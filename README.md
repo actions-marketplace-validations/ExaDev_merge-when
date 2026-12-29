@@ -55,6 +55,8 @@ jobs:
 
 Do not add a checkout step that fetches pull request code. Running no pull request code is what makes the `pull_request_target` trigger safe.
 
+By default GitHub blocks `pull_request_target` in public repositories, enforced from 2 December 2026 ([GitHub's guide](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)). In a public repository, create an [Actions policy](https://docs.github.com/en/actions/how-tos/administer/control-workflow-execution) targeting this workflow file, with an event rule that allows `pull_request_target`. The rule is an allowlist, so name every other event the file uses too (`workflow_run` in the example above). Without the policy, adding the label or marking a pull request ready merges nothing, while `workflow_run` still does. Every other workflow that uses the trigger, such as the one under [Linearising a branch](#linearising-a-branch), needs the same.
+
 A pull request is considered only when it still has the commit that triggered the run at its head, and the merge is pinned to that commit, so a push made after the conditions held is never merged unseen.
 
 ## Conditions
@@ -110,12 +112,12 @@ jobs:
 
 - **CI has to run on drafts.** The aggregate check must report on a draft's head commit, so don't skip CI jobs with `if: github.event.pull_request.draft == false` or leave `ready_for_review` as the only trigger; GitHub's default `pull_request` types already include drafts.
 - **The token must not be `GITHUB_TOKEN`.** GitHub starts no workflow from an event that token caused, so a pull request it marked ready would never trigger the `ready_for_review` run of the merge workflow. Give `merge-token`, or `app-id` and `app-private-key`; the action refuses to run without one.
-- **`then: ready` takes no merge settings.** `not-draft` (which a draft can never meet), `merge-method`, `ssh-key` and `update-behind` are each rejected before any pull request is touched.
+- **`then: ready` takes no merge settings.** `not-draft` (which a draft can never meet), `merge-method`, `ssh-key`, `update-behind`, `merge-behind` and `allow-merge-commits` are each rejected before any pull request is touched.
 - **It is reversible but not pinned.** `gh pr ready` has no head-commit pin, so a push landing between the check and the call is readied with it. A pull request readied wrongly goes back with `gh pr ready <number> --undo`.
 
 ## Linearising a branch
 
-With `then: linearise`, a pull request whose branch holds merge commits is rebased onto its base and the result is pushed to its branch with a lease on the head commit that was checked, so CI runs on the new head. A rebase drops the merge commits and replays the rest, which loses any conflict resolved inside one, so the branch is rewritten only when the rebased tree is the tree that merging the head into the base gives. Otherwise nothing is pushed and the run says the branch needs rebasing by hand. A pull request with no merge commits, or from a fork, is left alone. It needs `merge-token`, `app-id` or `ssh-key`, never `GITHUB_TOKEN`, whose push would start no CI run, and takes no `merge-method` or `update-behind`.
+With `then: linearise`, a pull request whose branch holds merge commits is rebased onto its base and the result is pushed to its branch with a lease on the head commit that was checked, so CI runs on the new head. A rebase drops the merge commits and replays the rest, which loses any conflict resolved inside one, so the branch is rewritten only when the rebased tree is the tree that merging the head into the base gives. Otherwise nothing is pushed and the run says the branch needs rebasing by hand. A pull request with no merge commits, or from a fork, is left alone. It needs `merge-token`, `app-id` or `ssh-key`, never `GITHUB_TOKEN`, whose push would start no CI run, and takes no `merge-method`, `update-behind` or `merge-behind`.
 
 Run it when a pull request is opened or pushed to, under the same `pull_request_target` caution as the merge: nothing here checks out or runs pull request code, since the rebase happens in a fresh repository holding only the fetched commits.
 
@@ -136,11 +138,11 @@ jobs:
             not-draft
 ```
 
-A `fast-forward` merge refuses a pull request that still has merge commits, because its push would put them on the base branch.
+A `fast-forward` merge refuses a pull request that still has merge commits, because its push would put them on the base branch, unless `allow-merge-commits: true` says they belong there (a subtree merge, whose merge commit is the content a rebase would drop). With `update-behind`, such a pull request that has fallen behind its base is brought up to date by merging the base into it, a push that only adds commits, since a rebase would drop its merge commits.
 
 ## Rebasing a branch
 
-`then: rebase` brings a pull request that has fallen behind its base up to date: its commits are replayed onto the base and pushed to its branch with a lease on the head that was read, so CI runs on the new head and a later run can merge it. It is a different effect from `linearise`, which removes merge commits: a branch that is both behind and holds merge commits is left alone by `rebase`, which says to linearise it first, since a rebase would drop those merge commits and any conflict resolved inside one. A rebase that conflicts pushes nothing and the run says the branch needs updating by hand. A fork's pull request is left alone, and the credential rules are those of `linearise`: `merge-token`, `app-id` or `ssh-key`, never `GITHUB_TOKEN`, with no `merge-method` or `update-behind`.
+`then: rebase` brings a pull request that has fallen behind its base up to date: its commits are replayed onto the base and pushed to its branch with a lease on the head that was read, so CI runs on the new head and a later run can merge it. It is a different effect from `linearise`, which removes merge commits: a branch that is both behind and holds merge commits is left alone by `rebase`, which says to linearise it first, since a rebase would drop those merge commits and any conflict resolved inside one. A pull request whose head already contains its base is left alone, whatever the conditions say. A rebase that conflicts pushes nothing and the run says the branch needs updating by hand. A fork's pull request is left alone, and the credential rules are those of `linearise`: `merge-token`, `app-id` or `ssh-key`, never `GITHUB_TOKEN`, with no `merge-method`, `update-behind` or `merge-behind`.
 
 What triggers it is a push to the base branch, which moves every open pull request's base and changes no pull request's head, so unlike the other effects it does not look for the pull requests that have the triggering commit at their head. It considers every open pull request, each at the head it has now, and the `when` lines decide which are rebased. `behind` is the condition that makes the run a no-op for those already up to date; `label` keeps it to the pull requests that opted in, and a `not-draft` line leaves drafts alone.
 
@@ -166,6 +168,37 @@ jobs:
             behind
 ```
 
+## Lost connections
+
+A read of GitHub's API that never got an answer, or got a gateway error (502, 503 or 504), is tried again before the run fails, as is a fetch or push whose connection failed. A write through the API is never repeated, since one that lost its answer may have been applied.
+
+## Re-running jobs lost to the runner
+
+A job on a self-hosted runner that restarts mid-job ends failed or cancelled, the aggregate check fails and nothing is merged until someone re-runs the failed jobs. With `rerun-lost-runners: <n>` (default `0`, which does nothing), a `workflow_run` that did not succeed has the check-run annotations of every job that did not succeed (anything but success, skipped, neutral or still running) read, and its failed jobs are re-run when every one of them carries a runner-loss annotation (its message starts `The self-hosted runner lost communication with the server`). A job that failed with a test or build error, or was cancelled by its own timeout (its message starts `The job has exceeded the maximum execution time`), is never re-run, and one such job stops the re-run of the others. The run's attempt number bounds it: a run past attempt `n` is left alone, so `n` re-runs at most. Any other event (a label added, say) names no run, so nothing is re-run and the pull request is merged on its conditions as usual. A job is classified by its annotation and never by its conclusion, except that a `timed_out` job without a runner-loss annotation counts as a timeout: a job lost to its runner can show as failed with its running step left without a conclusion, and one stopped by its timeout shows as cancelled. Each job is written to the step summary as re-run or left alone with the reason.
+
+The workflow that runs the action must be triggered by `workflow_run` and let the job start when the run did not succeed, and the token that re-runs the run is `read-token` (`github.token` by default), which needs `actions: write`. A run that did succeed is merged as usual. It is only used with `then: merge`.
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  actions: write
+
+jobs:
+  merge:
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ExaDev/merge-when@v1
+        with:
+          merge-token: ${{ secrets.MERGE_TOKEN }}
+          rerun-lost-runners: 2
+          when: |
+            label: automerge
+            check: Required checks
+```
+
 ## Credentials
 
 How the merge is made decides which credential you give. At most one of `merge-token`, `app-id` and `ssh-key`.
@@ -177,25 +210,73 @@ How the merge is made decides which credential you give. At most one of `merge-t
 
 A deploy key is an SSH key and cannot call the API, so it only works with `fast-forward`. Use a credential other than `GITHUB_TOKEN` when the merge should start workflows (a release on `main`), because GitHub does not start workflows from pushes made with `GITHUB_TOKEN`. A protected base branch needs the credential's identity to be a bypass actor.
 
-`fast-forward` fetches the pull request's head and pushes that exact commit to the base branch, which GitHub records as the pull request being merged. Because it is a push of existing commits, a pull request that is behind its base is not merged (the push is rejected) and is left for its author to update, unless `update-behind: true`: the action then rebases the head branch onto the base and pushes it back with a lease on the head it saw, so CI runs on the new head and a later run merges it. Fork pull requests and rebases that conflict are left alone.
+With `ssh-key`, a fetch or push whose connection fails is tried again on GitHub's other SSH port, moving between port 22 and [port 443 at `ssh.github.com`](https://docs.github.com/en/authentication/troubleshooting-ssh/using-ssh-over-the-https-port), and stays on the one that connects, so a runner that cannot reach port 22 still merges.
+
+`fast-forward` fetches the pull request's head and pushes that exact commit to the base branch, which GitHub records as the pull request being merged. Because it is a push of existing commits, a pull request that is behind its base is not merged (the push is rejected) and is left for its author to update, unless `update-behind: true`: the action then rebases the head branch onto the base and pushes it back with a lease on the head it saw, so CI runs on the new head and a later run merges it. Fork pull requests and rebases that conflict are left alone. A pull request counts as behind only when the base, fetched again after the rejected push, is not contained in its head; any other failed push fails the run with git's error. A fetch or push whose connection fails is tried up to three times in all, for every effect that uses git. Over SSH, a connection that cannot be opened or stops answering is given up on, so it counts as one that failed.
+
+With `merge-behind: true`, a pull request that is behind its base is merged instead with a merge commit: the action merges the head that passed the check into the base as it is now, with the base as first parent and the head as second, and pushes that commit to the base branch. The head becomes part of the base, so GitHub records the pull request as merged, and the push starts the base branch's workflows. Nothing is pushed to the pull request's branch, and its checks are not run again, so this ends the loop `update-behind` falls into when the base moves faster than CI finishes: each rebase gives the pull request a new head, whose checks must pass again before a later run can merge it. A pull request that is not behind is still fast-forwarded, so the base branch stays linear whenever it can. The push is not forced, so it fails if the base moves while the merge commit is being made; the action then merges onto the new base, up to three times in all. A pull request that doesn't merge cleanly, or whose base keeps moving, is left to `update-behind` when it is set and left alone when it is not. A fork's pull request is merged onto the base like any other, and its branch is never pushed to.
+
+The trade-off: the combined tree, the pull request's head merged with whatever reached the base after its checks started, is never checked before it lands. The checks that run on a push to the base branch are what test it, so they must run on that push, and a failure there is fixed on the base branch, as it would be after any merge made without a required up-to-date check. Use `update-behind` alone where every tree must pass before it reaches the base, and accept that it may never converge while the base moves faster than CI finishes.
+
+## Merging over release commits
+
+A release that commits to the base branch, such as a version bump and the changelog, puts every open pull request behind it, and with `update-behind` each of them then runs its checks again although nothing they test has changed. With `release-files`, a `fast-forward` pull request whose conditions hold, and which is behind its base only by release commits, is rebased onto the base and merged without its checks running again. The base branch stays linear.
+
+```yaml
+permissions:
+  contents: write
+  pull-requests: read
+  checks: read
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ExaDev/merge-when@v1
+        with:
+          merge-method: fast-forward
+          ssh-key: ${{ secrets.MERGE_DEPLOY_KEY }}
+          update-behind: true
+          release-files: scripts/release-version-files.txt
+          release-authors: semantic-release-bot@martynus.net, 41898282+github-actions[bot]@users.noreply.github.com
+          when: |
+            label: automerge
+            check: Required checks
+```
+
+`release-files` is the path of a file in the repository that lists the files a release may change, one path per line, with blank lines and lines starting with `#` skipped. `CHANGELOG.md` is always one of them. It is off unless set. Each commit the base has gained since the pull request left it is judged by itself, and has to meet all of these:
+
+- It has one parent, and only edits files that already exist and are listed: no addition, deletion or change of mode.
+- Its author's and its committer's email addresses are both in `release-authors`.
+- GitHub's [activity log](https://docs.github.com/en/rest/repos/repos#list-repository-activities) records `release-pusher` pushing it, as the last commit of a push. The addresses in a commit are whatever its maker wrote, so this is what ties it to the release automation. The default, `github-actions[bot]`, is the login of a push made with `GITHUB_TOKEN`; a push made with a deploy key is logged as the user who added the key.
+
+The pull request must not change the list, or any file those commits changed, and must not come from a fork or hold merge commits. The list is read from the commit where the pull request left the base, so neither side can extend it, and what is pushed has to differ from the tested tree by exactly the release's own changes. Anything else leaves the pull request to `merge-behind` and `update-behind` as if `release-files` were not set, with the reason in the step summary. When GitHub's activity log can't be read, the run fails and nothing is merged.
+
+GitHub marks a pull request merged when its head reaches the base, so its branch is moved to the rebased commits just before the base is. That push is made with the job's `GITHUB_TOKEN`, which needs `contents: write`, because a push by another credential would start the very checks this avoids; a run GitHub records for it waits for approval and takes no runner. `GITHUB_TOKEN` can't push a change to a workflow file, so a pull request that makes one is left to `update-behind`. The base is pushed with the merge credential, never forced, and starts the base branch's workflows as any merge does; if it has moved meanwhile, the branch is put back to the tested head and the new base is judged afresh. A ruleset that requires checks on the base branch refuses the rebased commits unless the merge credential may bypass it.
 
 ## Inputs
 
-| Input                       | Default             | Meaning                                                                    |
-| --------------------------- | ------------------- | -------------------------------------------------------------------------- |
-| `when`                      | required            | The conditions, above                                                      |
-| `then`                      | `merge`             | `merge`, `ready` to mark a draft ready for review, `linearise` or `rebase` |
-| `merge-method`              | `rebase`            | `rebase`, `squash`, `merge` or `fast-forward`, for `then: merge`           |
-| `merge-token`               |                     | An API token                                                               |
-| `app-id`, `app-private-key` |                     | A GitHub App to mint a token from                                          |
-| `ssh-key`                   |                     | A write deploy key, for `fast-forward`, `linearise` and `rebase`           |
-| `update-behind`             | `false`             | For `fast-forward`, rebase a behind pull request instead of leaving it     |
-| `read-token`                | `github.token`      | Token used to read pull requests, checks and review threads                |
-| `head-sha`                  | event's head commit | Commit to act on                                                           |
+| Input                       | Default               | Meaning                                                                                                                   |
+| --------------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `when`                      | required              | The conditions, above                                                                                                     |
+| `then`                      | `merge`               | `merge`, `ready` to mark a draft ready for review, `linearise` or `rebase`                                                |
+| `merge-method`              | `rebase`              | `rebase`, `squash`, `merge` or `fast-forward`, for `then: merge`                                                          |
+| `merge-token`               |                       | An API token                                                                                                              |
+| `app-id`, `app-private-key` |                       | A GitHub App to mint a token from                                                                                         |
+| `ssh-key`                   |                       | A write deploy key, for `fast-forward`, `linearise` and `rebase`                                                          |
+| `update-behind`             | `false`               | For `fast-forward`, rebase a behind pull request instead of leaving it                                                    |
+| `merge-behind`              | `false`               | For `fast-forward`, merge a behind pull request with a merge commit                                                       |
+| `release-files`             |                       | For `fast-forward`, the file listing what a release commit may change, which turns on merging over release commits, above |
+| `release-authors`           |                       | With `release-files`, the email addresses of release commits, separated by commas                                         |
+| `release-pusher`            | `github-actions[bot]` | With `release-files`, the login that pushes release commits                                                               |
+| `allow-merge-commits`       | `false`               | For `fast-forward`, merge a pull request that holds merge commits                                                         |
+| `rerun-lost-runners`        | `0`                   | For `then: merge`, how often a run lost to its runner is re-run, above                                                    |
+| `read-token`                | `github.token`        | Token used to read pull requests, checks and review threads; re-runs runs                                                 |
+| `head-sha`                  | event's head commit   | Commit to act on                                                                                                          |
 
 ## Development
 
-`npm test` runs the [bats](https://bats-core.readthedocs.io) suite for `merge.sh` against fake `gh` and `git` executables and the unit tests for the release plugins, and `npm run shellcheck` lints the script. CI also runs the composite action itself from the checkout, so its `when-core` step is exercised against the published `v1`, and commitlint, actionlint, typecheck, lint and format checks, aggregated into one `Required Checks` job.
+`npm test` runs the [bats](https://bats-core.readthedocs.io) suite for `merge.sh` against fake `gh` and `git` executables (and the real `git` where the commits themselves are what is judged) and the unit tests for the release plugins, and `npm run shellcheck` lints the script. CI also runs the composite action itself from the checkout, so its `when-core` step is exercised against the published `v1`, and commitlint, actionlint, typecheck, lint and format checks, aggregated into one `Required Checks` job.
 
 This repository merges its own labelled pull requests with the action, using `fast-forward` and the release deploy key (`.github/workflows/merge-when.yml`).
 
